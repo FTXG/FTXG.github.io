@@ -226,14 +226,14 @@
                     <span style="color:#888;">${p.serial}.</span>
                     <span>${p.name}</span>
                 </li>`;
-                // <span style="color:#e74c3c;font-weight:500;margin-left:6px;">${p.price}</span>
+                <span style="color:#e74c3c;font-weight:500;margin-left:6px;">${p.price}</span>
             });
             html += '</ul>';
             contentDiv.innerHTML = html;
 
             // 制表符分隔，方便粘贴到 Excel / 表格
             const tsvText = products
-                .map(p => `${p.serial}.${p.name}`)  //\t${p.price}
+                .map(p => `${p.serial}.${p.name}\t${p.price}`)  //\t${p.price}
                 .join('\n');
 
             container.dataset.productList = JSON.stringify({
