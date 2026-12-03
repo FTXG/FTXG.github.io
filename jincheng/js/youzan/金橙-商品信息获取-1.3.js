@@ -225,8 +225,8 @@
                 html += `<li style="margin-bottom:4px;">
                     <span style="color:#888;">${p.serial}.</span>
                     <span>${p.name}</span>
+                    <span style="color:#e74c3c;font-weight:500;margin-left:6px;">${p.price}</span>
                 </li>`;
-                <span style="color:#e74c3c;font-weight:500;margin-left:6px;">${p.price}</span>
             });
             html += '</ul>';
             contentDiv.innerHTML = html;
