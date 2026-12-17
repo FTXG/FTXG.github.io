@@ -1,0 +1,245 @@
+// ==UserScript==
+// @name         金橙 - 物流识别与拆单模板生成
+// @namespace    http://tampermonkey.net/
+// @version      2.2
+// @description  上传订单文件，调用有赞物流识别接口，生成 BIFF8 .xls 拆单发货模板
+// @author       -
+// @match        https://www.youzan.com/v4/trade/delivery/batch*
+// @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const API_URL = 'https://www.youzan.com/v4/trade/delivery/queryAutoExpressCompany.json';
+    const CONCURRENCY = 5;
+    const FAIL_TEXT = '识别失败';
+    const SHEET_NAME = '拆单发货模版3';   // 注意：模版（非“模板”），与需求一致
+
+    // ---------- UI ----------
+    function injectUI() {
+        const panel = document.createElement('div');
+        panel.id = 'yzy-batch-helper';
+        panel.style.cssText = `
+            position: fixed; top: 20px; right: 20px; z-index: 999999;
+            background: #fff; border: 1px solid #ddd; border-radius: 8px;
+            padding: 16px; width: 340px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-size: 13px;
+        `;
+        panel.innerHTML = `
+            <h3 style="margin:0 0 12px; font-size:15px; color:#333;">📦 批量发货助手</h3>
+            <div style="margin-bottom:10px;">
+                <label style="display:block; margin-bottom:4px; color:#666;">上传订单文件 (.xlsx/.xls/.csv)</label>
+                <input type="file" id="yzy-file-input" accept=".xlsx,.xls,.csv" style="width:100%;">
+                <div style="font-size:11px; color:#999; margin-top:2px;">
+                    必需列：订单号、商品规格ID、快递单号（列名含“单号”即可）<br>
+                    输出：BIFF8 .xls / 单工作表「${SHEET_NAME}」/ 列序：订单号 · 商品规格ID · 商品数量 · 物流公司 · 物流单号
+                </div>
+            </div>
+            <button id="yzy-process-btn" style="width:100%; padding:8px; background:#2b7de9; color:#fff; border:none; border-radius:4px; cursor:pointer; font-size:14px;">
+                解析并生成模板
+            </button>
+            <div id="yzy-progress" style="margin-top:8px; font-size:12px; color:#2b7de9; display:none;"></div>
+            <div id="yzy-log" style="margin-top:8px; max-height:140px; overflow-y:auto; font-size:12px; color:#555; background:#f9f9f9; padding:6px; border-radius:4px; border:1px solid #eee;"></div>
+        `;
+        document.body.appendChild(panel);
+        document.getElementById('yzy-process-btn').addEventListener('click', handleProcess);
+    }
+
+    function log(msg, isError = false) {
+        const el = document.getElementById('yzy-log');
+        const div = document.createElement('div');
+        div.style.color = isError ? '#d9534f' : '#555';
+        div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+        el.appendChild(div);
+        el.scrollTop = el.scrollHeight;
+    }
+
+    function setProgress(text) {
+        const el = document.getElementById('yzy-progress');
+        el.style.display = 'block';
+        el.textContent = text;
+    }
+
+    function findColumn(header, patterns, excludePatterns = []) {
+        for (let i = 0; i < header.length; i++) {
+            const h = String(header[i] || '').trim();
+            if (!h) continue;
+            if (excludePatterns.some(p => h.includes(p))) continue;
+            if (patterns.some(p => h.includes(p))) return i;
+        }
+        return -1;
+    }
+
+    // ---------- 主流程 ----------
+    async function handleProcess() {
+        const fileInput = document.getElementById('yzy-file-input');
+        const file = fileInput.files[0];
+        if (!file) { log('请先选择文件', true); return; }
+
+        const csrfToken = window._global?.csrf_token || '';
+        if (!csrfToken) {
+            log('未找到 window._global.csrf_token，请确认已登录有赞后台并刷新页面', true);
+            return;
+        }
+
+        let workbook;
+        try {
+            const data = await file.arrayBuffer();
+            workbook = XLSX.read(data, { type: 'array' });
+        } catch (e) {
+            log('文件读取失败: ' + e.message, true);
+            return;
+        }
+
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+        if (rows.length < 2) { log('文件内容为空或少于2行', true); return; }
+
+        const header = rows[0].map(h => String(h).trim());
+
+        const orderIdx   = findColumn(header, ['订单号', '订单编号'], ['商品', '售后']);
+        const barcodeIdx = findColumn(header, ['商品规格ID', '规格ID', '规格id', '商品编号', '条码']);
+        const expressIdx = findColumn(header, ['单号'], ['订单']);
+
+        const missing = [];
+        if (orderIdx === -1)   missing.push('订单号');
+        if (barcodeIdx === -1) missing.push('商品规格ID');
+        if (expressIdx === -1) missing.push('快递单号（列名含“单号”）');
+        if (missing.length > 0) {
+            log(`缺少必需列: ${missing.join('、')}`, true);
+            log(`当前表头: ${header.join(' | ')}`, true);
+            return;
+        }
+        log(`列定位成功 → 订单号[${header[orderIdx]}] 商品规格ID[${header[barcodeIdx]}] 快递单号[${header[expressIdx]}]`);
+
+        const dataRows = rows.slice(1).filter(r => String(r[orderIdx] || '').trim());
+        if (dataRows.length === 0) { log('没有有效数据行', true); return; }
+        log(`共 ${dataRows.length} 条记录`);
+
+        const expressNos = dataRows.map(r => String(r[expressIdx] || '').trim());
+        const uniqueExpressNos = [...new Set(expressNos.filter(n => n))];
+        log(`去重后待识别快递单号 ${uniqueExpressNos.length} 个`);
+
+        const companyMap = {};
+        let done = 0;
+        const total = uniqueExpressNos.length;
+        setProgress(`识别进度: 0/${total}`);
+
+        await concurrentPool(uniqueExpressNos, CONCURRENCY, async (expressNo) => {
+            try {
+                const company = await queryExpressCompany(expressNo, csrfToken);
+                companyMap[expressNo] = company || FAIL_TEXT;
+            } catch (e) {
+                companyMap[expressNo] = FAIL_TEXT;
+            }
+            done++;
+            if (done % 5 === 0 || done === total) {
+                setProgress(`识别进度: ${done}/${total}`);
+            }
+        });
+
+        log('物流识别完成，开始生成 BIFF8 .xls 模板...');
+
+        // ---------- 用 AOA + raw:true 显式构造单元格 ----------
+        // raw:true 下，aoa 中字符串保持字符串、数字保持数字，不会被“看起来像数字的字符串”误转
+        const aoa = [['订单号', '商品规格ID', '商品数量', '物流公司', '物流单号']];
+        dataRows.forEach(r => {
+            const expressNo = String(r[expressIdx] || '').trim();
+            const company = expressNo ? (companyMap[expressNo] || FAIL_TEXT) : FAIL_TEXT;
+            aoa.push([
+                String(r[orderIdx]   || '').trim(),   // 文本
+                String(r[barcodeIdx] || '').trim(),   // 文本
+                1,                                    // 数值
+                company,                              // 文本
+                expressNo,                            // 文本
+            ]);
+        });
+
+        const ws = XLSX.utils.aoa_to_sheet(aoa, { raw: true });
+
+        // 强制每列类型：文本列 t='s' + 格式'@'；数量列 t='n' + 格式'0'
+        const range = XLSX.utils.decode_range(ws['!ref']);
+        const TEXT_COLS = [0, 1, 3, 4];
+        for (let R = 1; R <= range.e.r; R++) {   // 第 0 行是表头，跳过
+            for (const C of TEXT_COLS) {
+                const addr = XLSX.utils.encode_cell({ r: R, c: C });
+                if (!ws[addr]) continue;
+                ws[addr].t = 's';
+                ws[addr].v = String(ws[addr].v ?? '');
+                ws[addr].z = '@';                // BIFF8 numFmt 49 = 文本
+            }
+            const qtyAddr = XLSX.utils.encode_cell({ r: R, c: 2 });
+            if (ws[qtyAddr]) {
+                ws[qtyAddr].t = 'n';
+                ws[qtyAddr].v = 1;
+                ws[qtyAddr].z = '0';
+            }
+        }
+
+        ws['!cols'] = [
+            { wch: 30 },
+            { wch: 18 },
+            { wch: 10 },
+            { wch: 16 },
+            { wch: 22 },
+        ];
+
+        // 只保留一个工作表
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, SHEET_NAME);
+
+        // 固定 BIFF8（OLE2 复合文档）
+        const wbout = XLSX.write(wb, { bookType: 'biff8', type: 'array' });
+        const blob = new Blob([wbout], { type: 'application/vnd.ms-excel' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        const baseName = file.name.replace(/\.[^.]+$/, '');
+        a.download = `${baseName}_${SHEET_NAME}.xls`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+
+        const failCount = Object.values(companyMap).filter(v => v === FAIL_TEXT).length;
+        log(`✅ 已生成 BIFF8 .xls | 工作表「${SHEET_NAME}」| ${aoa.length - 1} 行 | 失败 ${failCount} 个单号`, failCount > 0);
+        setProgress(`完成! 共 ${aoa.length - 1} 行`);
+    }
+
+    // ---------- 调用物流识别接口 ----------
+    async function queryExpressCompany(expressNo, csrfToken) {
+        const url = `${API_URL}?expressNo=${encodeURIComponent(expressNo)}&csrf_token=${encodeURIComponent(csrfToken)}`;
+        const resp = await fetch(url, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { 'Accept': 'application/json' },
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const json = await resp.json();
+        if (json && json.code === 0 && Array.isArray(json.data) && json.data.length > 0) {
+            return json.data[0].expressName || '';
+        }
+        return '';
+    }
+
+    // ---------- 并发池 ----------
+    async function concurrentPool(items, limit, worker) {
+        let i = 0;
+        const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (i < items.length) {
+                const idx = i++;
+                await worker(items[idx], idx);
+            }
+        });
+        await Promise.all(runners);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectUI);
+    } else {
+        injectUI();
+    }
+})();
