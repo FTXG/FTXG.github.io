@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         金橙 - 物流识别与拆单模板生成
 // @namespace    http://tampermonkey.net/
-// @version      2.2
-// @description  上传订单文件，调用有赞物流识别接口，生成 BIFF8 .xls 拆单发货模板
+// @version      2.3
+// @description  上传订单文件，调用有赞物流识别接口，生成 BIFF8 .xls 拆单发货模板（悬浮图标 / 可折叠 / 可拖动）
 // @author       -
 // @match        https://www.youzan.com/v4/trade/delivery/batch*
 // @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
@@ -15,27 +15,114 @@
     const API_URL = 'https://www.youzan.com/v4/trade/delivery/queryAutoExpressCompany.json';
     const CONCURRENCY = 5;
     const FAIL_TEXT = '识别失败';
-    const SHEET_NAME = '拆单发货模版3';   // 注意：模版（非“模板”），与需求一致
+    const SHEET_NAME = '拆单发货模版3';
 
-    // ---------- UI ----------
+    // ============================================================
+    // UI 注入：悬浮图标 + 可折叠可拖动面板
+    // ============================================================
     function injectUI() {
+        const container = document.createElement('div');
+        container.id = 'yzy-batch-helper';
+        container.style.cssText = 'position: fixed; z-index: 999999;';
+        // 初始位置：屏幕右上角附近
+        container.style.left = (window.innerWidth - 68) + 'px';
+        container.style.top = '100px';
+
+        // ---------- 悬浮小图标 ----------
+        const fab = document.createElement('div');
+        fab.id = 'yzy-fab';
+        fab.title = '点击展开 / 拖动移动';
+        fab.style.cssText = `
+            width: 48px;
+            height: 48px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #2b7de9, #1a5cbf);
+            color: #fff;
+            font-size: 22px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            box-shadow: 0 4px 12px rgba(43,125,233,0.4);
+            user-select: none;
+            transition: transform 0.15s, box-shadow 0.15s;
+        `;
+        fab.textContent = '📦';
+        fab.addEventListener('mouseenter', () => {
+            fab.style.transform = 'scale(1.08)';
+            fab.style.boxShadow = '0 6px 16px rgba(43,125,233,0.5)';
+        });
+        fab.addEventListener('mouseleave', () => {
+            fab.style.transform = 'scale(1)';
+            fab.style.boxShadow = '0 4px 12px rgba(43,125,233,0.4)';
+        });
+
+        // ---------- 完整面板 ----------
         const panel = document.createElement('div');
-        panel.id = 'yzy-batch-helper';
+        panel.id = 'yzy-panel';
         panel.style.cssText = `
-            position: fixed; top: 20px; right: 20px; z-index: 999999;
-            background: #fff; border: 1px solid #ddd; border-radius: 8px;
-            padding: 16px; width: 340px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+            display: none;
+            width: 340px;
+            background: #fff;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             font-size: 13px;
+            overflow: hidden;
         `;
-        panel.innerHTML = `
-            <h3 style="margin:0 0 12px; font-size:15px; color:#333;">📦 批量发货助手</h3>
+
+        // 标题栏（拖动把手）
+        const header = document.createElement('div');
+        header.id = 'yzy-panel-header';
+        header.style.cssText = `
+            padding: 10px 14px;
+            background: linear-gradient(135deg, #2b7de9, #1a5cbf);
+            color: #fff;
+            cursor: move;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            user-select: none;
+            font-weight: 500;
+        `;
+        header.innerHTML = `
+            <span style="display:flex; align-items:center; gap:6px;">📦 批量发货助手</span>
+            <span id="yzy-collapse-btn" title="折叠" style="
+                cursor: pointer;
+                font-size: 20px;
+                line-height: 1;
+                padding: 2px 8px;
+                border-radius: 4px;
+                transition: background 0.15s;
+            ">−</span>
+        `;
+
+        const collapseBtn = header.querySelector('#yzy-collapse-btn');
+        collapseBtn.addEventListener('mouseenter', () => {
+            collapseBtn.style.background = 'rgba(255,255,255,0.2)';
+        });
+        collapseBtn.addEventListener('mouseleave', () => {
+            collapseBtn.style.background = 'transparent';
+        });
+        // 阻止冒泡，避免点击折叠时触发拖动
+        collapseBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+        collapseBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            togglePanel(false);
+        });
+
+        // 面板内容
+        const body = document.createElement('div');
+        body.id = 'yzy-panel-body';
+        body.style.cssText = 'padding: 14px;';
+        body.innerHTML = `
             <div style="margin-bottom:10px;">
                 <label style="display:block; margin-bottom:4px; color:#666;">上传订单文件 (.xlsx/.xls/.csv)</label>
                 <input type="file" id="yzy-file-input" accept=".xlsx,.xls,.csv" style="width:100%;">
                 <div style="font-size:11px; color:#999; margin-top:2px;">
                     必需列：订单号、商品规格ID、快递单号（列名含“单号”即可）<br>
-                    输出：BIFF8 .xls / 单工作表「${SHEET_NAME}」/ 列序：订单号 · 商品规格ID · 商品数量 · 物流公司 · 物流单号
+                    输出：BIFF8 .xls / 单工作表「${SHEET_NAME}」
                 </div>
             </div>
             <button id="yzy-process-btn" style="width:100%; padding:8px; background:#2b7de9; color:#fff; border:none; border-radius:4px; cursor:pointer; font-size:14px;">
@@ -44,12 +131,119 @@
             <div id="yzy-progress" style="margin-top:8px; font-size:12px; color:#2b7de9; display:none;"></div>
             <div id="yzy-log" style="margin-top:8px; max-height:140px; overflow-y:auto; font-size:12px; color:#555; background:#f9f9f9; padding:6px; border-radius:4px; border:1px solid #eee;"></div>
         `;
-        document.body.appendChild(panel);
+
+        panel.appendChild(header);
+        panel.appendChild(body);
+        container.appendChild(fab);
+        container.appendChild(panel);
+        document.body.appendChild(container);
+
+        // 绑定拖动 + 点击
+        makeDraggable(container, fab, {
+            onClick: () => togglePanel(true),
+        });
+        makeDraggable(container, header, {});
+
+        // 绑定处理按钮
         document.getElementById('yzy-process-btn').addEventListener('click', handleProcess);
     }
 
+    // ============================================================
+    // 展开 / 折叠
+    // ============================================================
+    function togglePanel(show) {
+        const fab = document.getElementById('yzy-fab');
+        const panel = document.getElementById('yzy-panel');
+        const container = document.getElementById('yzy-batch-helper');
+        if (!fab || !panel) return;
+
+        if (show) {
+            fab.style.display = 'none';
+            panel.style.display = 'block';
+            // 展开后下一帧检查是否出屏
+            requestAnimationFrame(() => clampIntoViewport(container));
+        } else {
+            fab.style.display = 'flex';
+            panel.style.display = 'none';
+        }
+    }
+
+    // 把容器夹回视口内
+    function clampIntoViewport(container) {
+        if (!container) return;
+        const rect = container.getBoundingClientRect();
+        let newLeft = rect.left;
+        let newTop = rect.top;
+        if (rect.right > window.innerWidth) newLeft = window.innerWidth - rect.width;
+        if (rect.bottom > window.innerHeight) newTop = window.innerHeight - rect.height;
+        if (newLeft < 0) newLeft = 0;
+        if (newTop < 0) newTop = 0;
+        if (newLeft !== rect.left || newTop !== rect.top) {
+            container.style.right = 'auto';
+            container.style.bottom = 'auto';
+            container.style.left = newLeft + 'px';
+            container.style.top = newTop + 'px';
+        }
+    }
+
+    // ============================================================
+    // 拖动逻辑（含点击判定：位移 ≤ 3px 视为点击）
+    // ============================================================
+    function makeDraggable(el, handle, options = {}) {
+        const onClick = options.onClick;
+        let isDown = false;
+        let isDrag = false;
+        let startX = 0, startY = 0;
+        let startLeft = 0, startTop = 0;
+
+        handle.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return; // 只响应左键
+            isDown = true;
+            isDrag = false;
+            startX = e.clientX;
+            startY = e.clientY;
+            const rect = el.getBoundingClientRect();
+            startLeft = rect.left;
+            startTop = rect.top;
+            e.preventDefault();
+        });
+
+        document.addEventListener('mousemove', (e) => {
+            if (!isDown) return;
+            const dx = e.clientX - startX;
+            const dy = e.clientY - startY;
+            if (!isDrag && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+                isDrag = true;
+                el.style.right = 'auto';
+                el.style.bottom = 'auto';
+                el.style.left = startLeft + 'px';
+                el.style.top = startTop + 'px';
+                document.body.style.userSelect = 'none';
+                document.body.style.cursor = 'grabbing';
+            }
+            if (isDrag) {
+                el.style.left = (startLeft + dx) + 'px';
+                el.style.top = (startTop + dy) + 'px';
+            }
+        });
+
+        document.addEventListener('mouseup', () => {
+            if (!isDown) return;
+            const wasDrag = isDrag;
+            isDown = false;
+            isDrag = false;
+            document.body.style.userSelect = '';
+            document.body.style.cursor = '';
+            if (!wasDrag && onClick) onClick();
+        });
+    }
+
+    // ============================================================
+    // 日志 / 工具
+    // ============================================================
     function log(msg, isError = false) {
         const el = document.getElementById('yzy-log');
+        if (!el) return;
         const div = document.createElement('div');
         div.style.color = isError ? '#d9534f' : '#555';
         div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
@@ -59,6 +253,7 @@
 
     function setProgress(text) {
         const el = document.getElementById('yzy-progress');
+        if (!el) return;
         el.style.display = 'block';
         el.textContent = text;
     }
@@ -73,7 +268,9 @@
         return -1;
     }
 
-    // ---------- 主流程 ----------
+    // ============================================================
+    // 主处理流程
+    // ============================================================
     async function handleProcess() {
         const fileInput = document.getElementById('yzy-file-input');
         const file = fileInput.files[0];
@@ -143,8 +340,7 @@
 
         log('物流识别完成，开始生成 BIFF8 .xls 模板...');
 
-        // ---------- 用 AOA + raw:true 显式构造单元格 ----------
-        // raw:true 下，aoa 中字符串保持字符串、数字保持数字，不会被“看起来像数字的字符串”误转
+        // 构造 AOA（raw:true 保证文本/数值类型不被误转）
         const aoa = [['订单号', '商品规格ID', '商品数量', '物流公司', '物流单号']];
         dataRows.forEach(r => {
             const expressNo = String(r[expressIdx] || '').trim();
@@ -160,16 +356,16 @@
 
         const ws = XLSX.utils.aoa_to_sheet(aoa, { raw: true });
 
-        // 强制每列类型：文本列 t='s' + 格式'@'；数量列 t='n' + 格式'0'
+        // 强制单元格类型
         const range = XLSX.utils.decode_range(ws['!ref']);
         const TEXT_COLS = [0, 1, 3, 4];
-        for (let R = 1; R <= range.e.r; R++) {   // 第 0 行是表头，跳过
+        for (let R = 1; R <= range.e.r; R++) {
             for (const C of TEXT_COLS) {
                 const addr = XLSX.utils.encode_cell({ r: R, c: C });
                 if (!ws[addr]) continue;
                 ws[addr].t = 's';
                 ws[addr].v = String(ws[addr].v ?? '');
-                ws[addr].z = '@';                // BIFF8 numFmt 49 = 文本
+                ws[addr].z = '@';
             }
             const qtyAddr = XLSX.utils.encode_cell({ r: R, c: 2 });
             if (ws[qtyAddr]) {
@@ -187,11 +383,10 @@
             { wch: 22 },
         ];
 
-        // 只保留一个工作表
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, SHEET_NAME);
 
-        // 固定 BIFF8（OLE2 复合文档）
+        // BIFF8（OLE2 复合文档）
         const wbout = XLSX.write(wb, { bookType: 'biff8', type: 'array' });
         const blob = new Blob([wbout], { type: 'application/vnd.ms-excel' });
         const url = URL.createObjectURL(blob);
@@ -209,7 +404,9 @@
         setProgress(`完成! 共 ${aoa.length - 1} 行`);
     }
 
-    // ---------- 调用物流识别接口 ----------
+    // ============================================================
+    // 调用物流识别接口
+    // ============================================================
     async function queryExpressCompany(expressNo, csrfToken) {
         const url = `${API_URL}?expressNo=${encodeURIComponent(expressNo)}&csrf_token=${encodeURIComponent(csrfToken)}`;
         const resp = await fetch(url, {
@@ -225,7 +422,9 @@
         return '';
     }
 
-    // ---------- 并发池 ----------
+    // ============================================================
+    // 并发池
+    // ============================================================
     async function concurrentPool(items, limit, worker) {
         let i = 0;
         const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -237,6 +436,9 @@
         await Promise.all(runners);
     }
 
+    // ============================================================
+    // 启动
+    // ============================================================
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', injectUI);
     } else {
