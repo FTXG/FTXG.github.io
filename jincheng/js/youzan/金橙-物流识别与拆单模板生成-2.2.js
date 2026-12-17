@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         金橙 - 物流识别与拆单模板生成
 // @namespace    http://tampermonkey.net/
-// @version      2.3
+// @version      2.4
 // @description  上传订单文件，调用有赞物流识别接口，生成 BIFF8 .xls 拆单发货模板（悬浮图标 / 可折叠 / 可拖动）
 // @author       -
 // @match        https://www.youzan.com/v4/trade/delivery/batch*
@@ -18,13 +18,41 @@
     const SHEET_NAME = '拆单发货模版3';
 
     // ============================================================
+    // csrf_token 获取（页面真实 window + 轮询等待）
+    // ============================================================
+    const pageWindow = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+
+    function getCsrfToken() {
+        try {
+            if (pageWindow && pageWindow._global && pageWindow._global.csrf_token) return pageWindow._global.csrf_token;
+        } catch (e) {}
+        try {
+            if (window._global && window._global.csrf_token) return window._global.csrf_token;
+        } catch (e) {}
+        return null;
+    }
+
+    function sleep(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function waitForCsrf(timeout = 5000) {
+        const start = Date.now();
+        while (Date.now() - start < timeout) {
+            const t = getCsrfToken();
+            if (t) return t;
+            await sleep(200);
+        }
+        return '';
+    }
+
+    // ============================================================
     // UI 注入：悬浮图标 + 可折叠可拖动面板
     // ============================================================
     function injectUI() {
         const container = document.createElement('div');
         container.id = 'yzy-batch-helper';
         container.style.cssText = 'position: fixed; z-index: 999999;';
-        // 初始位置：屏幕右上角附近
         container.style.left = (window.innerWidth - 68) + 'px';
         container.style.top = '100px';
 
@@ -105,7 +133,6 @@
         collapseBtn.addEventListener('mouseleave', () => {
             collapseBtn.style.background = 'transparent';
         });
-        // 阻止冒泡，避免点击折叠时触发拖动
         collapseBtn.addEventListener('mousedown', (e) => e.stopPropagation());
         collapseBtn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -138,13 +165,11 @@
         container.appendChild(panel);
         document.body.appendChild(container);
 
-        // 绑定拖动 + 点击
         makeDraggable(container, fab, {
             onClick: () => togglePanel(true),
         });
         makeDraggable(container, header, {});
 
-        // 绑定处理按钮
         document.getElementById('yzy-process-btn').addEventListener('click', handleProcess);
     }
 
@@ -160,7 +185,6 @@
         if (show) {
             fab.style.display = 'none';
             panel.style.display = 'block';
-            // 展开后下一帧检查是否出屏
             requestAnimationFrame(() => clampIntoViewport(container));
         } else {
             fab.style.display = 'flex';
@@ -168,7 +192,6 @@
         }
     }
 
-    // 把容器夹回视口内
     function clampIntoViewport(container) {
         if (!container) return;
         const rect = container.getBoundingClientRect();
@@ -187,7 +210,7 @@
     }
 
     // ============================================================
-    // 拖动逻辑（含点击判定：位移 ≤ 3px 视为点击）
+    // 拖动逻辑
     // ============================================================
     function makeDraggable(el, handle, options = {}) {
         const onClick = options.onClick;
@@ -197,7 +220,7 @@
         let startLeft = 0, startTop = 0;
 
         handle.addEventListener('mousedown', (e) => {
-            if (e.button !== 0) return; // 只响应左键
+            if (e.button !== 0) return;
             isDown = true;
             isDrag = false;
             startX = e.clientX;
@@ -276,11 +299,14 @@
         const file = fileInput.files[0];
         if (!file) { log('请先选择文件', true); return; }
 
-        const csrfToken = window._global?.csrf_token || '';
+        // 用轮询等待 csrf_token（页面加载完成后可能稍晚才挂到 _global）
+        log('正在获取 csrf_token ...');
+        const csrfToken = await waitForCsrf(5000);
         if (!csrfToken) {
-            log('未找到 window._global.csrf_token，请确认已登录有赞后台并刷新页面', true);
+            log('未找到 csrf_token，请确认已登录有赞后台并刷新页面后重试', true);
             return;
         }
+        log('csrf_token 获取成功');
 
         let workbook;
         try {
@@ -340,23 +366,21 @@
 
         log('物流识别完成，开始生成 BIFF8 .xls 模板...');
 
-        // 构造 AOA（raw:true 保证文本/数值类型不被误转）
         const aoa = [['订单号', '商品规格ID', '商品数量', '物流公司', '物流单号']];
         dataRows.forEach(r => {
             const expressNo = String(r[expressIdx] || '').trim();
             const company = expressNo ? (companyMap[expressNo] || FAIL_TEXT) : FAIL_TEXT;
             aoa.push([
-                String(r[orderIdx]   || '').trim(),   // 文本
-                String(r[barcodeIdx] || '').trim(),   // 文本
-                1,                                    // 数值
-                company,                              // 文本
-                expressNo,                            // 文本
+                String(r[orderIdx]   || '').trim(),
+                String(r[barcodeIdx] || '').trim(),
+                1,
+                company,
+                expressNo,
             ]);
         });
 
         const ws = XLSX.utils.aoa_to_sheet(aoa, { raw: true });
 
-        // 强制单元格类型
         const range = XLSX.utils.decode_range(ws['!ref']);
         const TEXT_COLS = [0, 1, 3, 4];
         for (let R = 1; R <= range.e.r; R++) {
@@ -386,7 +410,6 @@
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, SHEET_NAME);
 
-        // BIFF8（OLE2 复合文档）
         const wbout = XLSX.write(wb, { bookType: 'biff8', type: 'array' });
         const blob = new Blob([wbout], { type: 'application/vnd.ms-excel' });
         const url = URL.createObjectURL(blob);
