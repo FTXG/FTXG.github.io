@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         金橙-有赞售后 - 物流状态自动标注
 // @namespace    https://www.youzan.com/
-// @version      1.0.0
-// @description  在待商家处理的售后页面，自动查询每笔订单的物流状态，标注「退回/未退回/未上传单号/无物流信息」
+// @version      1.0.1
+// @description  在待商家处理的售后页面，自动查询每笔订单的物流状态，标注「退回/未退回/未上传单号/无物流信息」（含取消寄件判定）
 // @match        https://www.youzan.com/v4/trade/refunds*
 // @grant        none
 // @run-at       document-start
@@ -16,6 +16,14 @@
     const MAX_RETRY = 2;     // 单个订单失败重试次数
     const RETRY_WAIT = 800;  // 重试等待
     /* ======================================== */
+
+    /* ---------- 退回类关键字（新增关键字只需改这里） ---------- */
+    const RETURN_KEYWORDS = ['退回', '取消寄件'];
+
+    function isReturnText(str) {
+        const s = String(str || '');
+        return RETURN_KEYWORDS.some(k => s.indexOf(k) !== -1);
+    }
 
     let capturedHeaders = null;
     const orderCache = new Map();   // orderNo -> status
@@ -144,17 +152,16 @@
             return '有单号，无物流信息';
         }
 
-        // 解析 expressProgressInfo，查找关键字"退回"
+        // 解析 expressProgressInfo，查找"退回"类关键字
+        // 命中任一关键字即视为退回（部分订单轨迹显示为"取消寄件"）
         let hasReturn = false;
         try {
             const arr = JSON.parse(progressInfo);
             if (Array.isArray(arr)) {
-                hasReturn = arr.some(item =>
-                    String(item && item.context || '').indexOf('退回') !== -1
-                );
+                hasReturn = arr.some(item => isReturnText(item && item.context));
             }
         } catch (e) {
-            hasReturn = String(progressInfo).indexOf('退回') !== -1;
+            hasReturn = isReturnText(progressInfo);
         }
 
         const isSigned = state.indexOf('已签收') !== -1;
