@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         金橙-直播数据展示（成交额&退款 - 轮询版）
 // @namespace    http://tampermonkey.net/
-// @version      2.2
-// @description  单行成交/退款轮询 + 头部月度汇总（按开播时间筛当月全部直播，自动翻页）
+// @version      2.3
+// @description  单行成交/退款轮询 + 头部月度汇总（手动切换月份触发，按开播时间筛选当月直播）
 // @author       You
 // @match        https://www.youzan.com/v4/live/manage/list*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=youzan.com
@@ -13,13 +13,11 @@
     'use strict';
 
     // ---------- 配置 ----------
-    const CONCURRENCY = 5;
-    const POLL_INTERVAL = 60000;
+    const CONCURRENCY = 5;          // 单行/汇总请求并发
+    const POLL_INTERVAL = 60000;    // 单行轮询间隔（月度汇总不参与轮询）
 
-    // 列表接口每页条数（可调大以减少翻页次数，但注意接口上限，通常 20~100）
-    const PLAN_PAGE_SIZE = 50;
-    // 列表接口最多翻多少页，防止死循环
-    const MAX_PLAN_PAGES = 200;
+    const PLAN_PAGE_SIZE = 100;     // 列表接口每页条数，尽量一次多拿，减少翻页
+    const MAX_PLAN_PAGES = 5;      // 最多翻 50 页，防止死循环
 
     // ---------- 状态 ----------
     let activeRequests = 0;
@@ -31,7 +29,6 @@
     let monthPicker = null;
     let currentMonth = getCurrentMonth();
     let summaryRefreshing = false;
-    let summaryRefreshTimer = null;
 
     // ---------- 工具函数 ----------
     function getCurrentMonth() {
@@ -40,18 +37,15 @@
     }
 
     /**
-     * 返回某月的首尾日期字符串。
-     * 默认格式：yyyy-MM-01 00:00:00 ~ yyyy-MM-last 23:59:59
-     * 如果 pageLivePlan 接口只接受日期（yyyy-MM-dd），把 suffix 去掉即可。
+     * 有赞列表接口的 realStartTimeStart/End 实际接受不补零的月份格式，
+     * 例如 "2019-3-01 00:00:00"。这里刻意不补零。
      */
     function getMonthRangeForPlan(monthStr) {
         const [year, month] = monthStr.split('-').map(Number);
-        const mm = String(month).padStart(2, '0');
         const lastDay = new Date(year, month, 0).getDate();
         return {
-            // 如果接口报日期格式错误，可把 " 00:00:00" / " 23:59:59" 去掉
-            start: `${year}-${mm}-01 00:00:00`,
-            end: `${year}-${mm}-${String(lastDay).padStart(2, '0')} 23:59:59`
+            start: `${year}-${month}-01 00:00:00`,
+            end: `${year}-${month}-${lastDay} 23:59:59`
         };
     }
 
@@ -62,11 +56,11 @@
         return match ? match[1] : null;
     }
 
-    // 从有赞分页返回结构中稳健地取出数组和总数
+    // 从分页返回结构中稳健地取出数组和总数
     function extractList(data) {
         if (!data) return [];
         if (Array.isArray(data)) return data;
-        return data.list || data.records || data.items || data.content || data.dataList || [];
+        return data.list || data.records || data.items || data.content || data.dataList || data.pageData || [];
     }
 
     function extractTotal(data) {
@@ -74,36 +68,42 @@
         return data.total ?? data.totalCount ?? data.totalNum ?? data.totalSize ?? null;
     }
 
-    // 从单条直播计划中取 livePlanId（字段名可能不同，做兼容）
     function extractLivePlanId(item) {
         if (!item) return null;
         return item.livePlanId ?? item.live_plan_id ?? item.planId ?? item.id ?? null;
     }
 
-    // ---------- 单行统计接口（不再传月份参数）----------
+    /**
+     * 二次过滤：如果接口仍返回了非当月的直播，
+     * 尝试从 item.realStartTime / item.liveStartTime / item.startTime 中判断月份，
+     * 只保留目标月份的直播。如果字段不存在，则不过滤（信任接口）。
+     */
+    function filterByMonth(list, monthStr) {
+        const [year, month] = monthStr.split('-').map(Number);
+        return list.filter(item => {
+            const raw = item.realStartTime ?? item.liveStartTime ?? item.startTime ?? item.beginTime;
+            if (!raw) return true; // 没有时间字段，无法判断，保留
+            const d = new Date(typeof raw === 'number' ? raw : String(raw).replace(/-/g, '/'));
+            if (isNaN(d.getTime())) return true; // 无法解析，保留
+            return d.getFullYear() === year && (d.getMonth() + 1) === month;
+        });
+    }
+
+    // ---------- 单行统计接口（不传月份参数）----------
     function fetchLiveStats(livePlanId) {
         return new Promise((resolve, reject) => {
             const url = `https://www.youzan.com/v4/live/api/dashboard/liveTotalStat.json?livePlanId=${encodeURIComponent(livePlanId)}`;
-            fetch(url, {
-                credentials: 'include',
-                headers: { 'Accept': 'application/json' }
-            })
-                .then(response => {
-                    if (!response.ok) throw new Error('请求失败');
-                    return response.json();
-                })
+            fetch(url, { credentials: 'include', headers: { 'Accept': 'application/json' } })
+                .then(r => { if (!r.ok) throw new Error('请求失败'); return r.json(); })
                 .then(json => {
-                    if (json.code === 0 && json.data) {
-                        resolve(json.data);
-                    } else {
-                        reject(new Error('接口返回错误：' + json.msg));
-                    }
+                    if (json.code === 0 && json.data) resolve(json.data);
+                    else reject(new Error('接口返回错误：' + json.msg));
                 })
                 .catch(reject);
         });
     }
 
-    // ---------- 列表分页接口：按开播时间筛当月直播 ----------
+    // ---------- 列表分页接口 ----------
     function fetchLivePlanPage(page, pageSize, monthStr) {
         return new Promise((resolve, reject) => {
             const { start, end } = getMonthRangeForPlan(monthStr);
@@ -119,20 +119,11 @@
                 realStartTimeEnd: end
             });
             const url = `https://www.youzan.com/v4/live/api/manage/pageLivePlan.json?${params.toString()}`;
-            fetch(url, {
-                credentials: 'include',
-                headers: { 'Accept': 'application/json' }
-            })
-                .then(response => {
-                    if (!response.ok) throw new Error('列表请求失败');
-                    return response.json();
-                })
+            fetch(url, { credentials: 'include', headers: { 'Accept': 'application/json' } })
+                .then(r => { if (!r.ok) throw new Error('列表请求失败'); return r.json(); })
                 .then(json => {
-                    if (json.code === 0 && json.data) {
-                        resolve(json.data);
-                    } else {
-                        reject(new Error('列表接口返回错误：' + json.msg));
-                    }
+                    if (json.code === 0 && json.data) resolve(json.data);
+                    else reject(new Error('列表接口返回错误：' + json.msg));
                 })
                 .catch(reject);
         });
@@ -140,7 +131,7 @@
 
     /**
      * 翻页获取某月所有直播的 livePlanId。
-     * 策略：优先用 total 判断是否翻完；拿不到 total 时，用“本页条数 < pageSize”判断结束。
+     * 每页拿到数据后先做一次客户端月份过滤，再决定是否继续翻页。
      */
     async function fetchAllLivePlanIdsForMonth(monthStr) {
         const ids = [];
@@ -157,12 +148,13 @@
                 break;
             }
 
-            const list = extractList(data);
-            if (total === null) {
-                total = extractTotal(data);
-            }
+            const rawList = extractList(data);
+            if (total === null) total = extractTotal(data);
 
-            for (const item of list) {
+            // 客户端二次过滤，兜底接口忽略日期参数的情况
+            const monthList = filterByMonth(rawList, monthStr);
+
+            for (const item of monthList) {
                 const id = extractLivePlanId(item);
                 if (id != null && !seen.has(id)) {
                     seen.add(id);
@@ -170,14 +162,9 @@
                 }
             }
 
-            // 没有数据了
-            if (list.length === 0) break;
-
-            // 如果知道总数，判断是否已经拉完
+            if (rawList.length === 0) break;
             if (total != null && ids.length >= total) break;
-
-            // 如果不知道总数，本页不足一页说明是最后一页
-            if (total == null && list.length < PLAN_PAGE_SIZE) break;
+            if (total == null && rawList.length < PLAN_PAGE_SIZE) break;
 
             page++;
         }
@@ -185,27 +172,18 @@
         return ids;
     }
 
-    // 并发执行工具
     function runWithConcurrency(tasks, concurrency) {
-        return new Promise((resolve) => {
+        return new Promise(resolve => {
             if (tasks.length === 0) { resolve(); return; }
-            let index = 0;
-            let active = 0;
-            let completed = 0;
-
+            let index = 0, active = 0, completed = 0;
             function runNext() {
                 if (completed >= tasks.length) { resolve(); return; }
                 while (active < concurrency && index < tasks.length) {
                     const task = tasks[index++];
                     active++;
-                    Promise.resolve()
-                        .then(task)
-                        .catch(() => {})
-                        .finally(() => {
-                            active--;
-                            completed++;
-                            runNext();
-                        });
+                    Promise.resolve().then(task).catch(() => {}).finally(() => {
+                        active--; completed++; runNext();
+                    });
                 }
             }
             runNext();
@@ -216,55 +194,40 @@
     function updateStatDisplay(statDiv, data) {
         const gmv = data.gmv || 0;
         const refund = data.refundOrderGmv || 0;
-        const gmvYuan = (gmv / 100).toFixed(2);
-        const refundYuan = (refund / 100).toFixed(2);
-
         statDiv.innerHTML = `
         <div style="display: flex; justify-content: space-around; width: 100%;">
             <div style="text-align: center;">
                 <div style="color: red; font-weight: bold;">成交</div>
-                <div style="color: red;">¥${gmvYuan}</div>
+                <div style="color: red;">¥${(gmv / 100).toFixed(2)}</div>
             </div>
             <div style="text-align: center;">
                 <div style="color: green; font-weight: bold;">退款</div>
-                <div style="color: green;">¥${refundYuan}</div>
+                <div style="color: green;">¥${(refund / 100).toFixed(2)}</div>
             </div>
-        </div>
-    `;
+        </div>`;
     }
 
     function processRow(row) {
         if (row.dataset.processed === 'true') return;
-
         const titleDiv = row.querySelector('div.fmJV_');
         if (!titleDiv) return;
         const link = titleDiv.querySelector('a.RFagL');
         if (!link) return;
-
         const livePlanId = getLivePlanId(link);
         if (!livePlanId) return;
-
         row.dataset.processed = 'true';
 
         let statDiv = titleDiv.querySelector('.live-stat-container');
         if (!statDiv) {
             statDiv = document.createElement('span');
             statDiv.className = 'live-stat-container';
-            statDiv.style.cssText = `
-                display: inline-block;
-                font-size: 12px;
-                color: #333;
-                margin-left: 16px;
-                white-space: nowrap;
-                overflow: visible;
-            `;
+            statDiv.style.cssText = 'display:inline-block;font-size:12px;color:#333;margin-left:16px;white-space:nowrap;overflow:visible;';
             statDiv.textContent = '加载中...';
             titleDiv.style.display = 'flex';
             titleDiv.style.alignItems = 'center';
             titleDiv.style.flexWrap = 'nowrap';
             titleDiv.appendChild(statDiv);
         }
-
         rowDataMap.set(livePlanId, { statDiv, row });
         enqueueRequest(livePlanId, statDiv);
     }
@@ -279,7 +242,6 @@
         if (activeRequests >= CONCURRENCY || requestQueue.length === 0) return;
         activeRequests++;
         const { livePlanId, statDiv } = requestQueue.shift();
-
         fetchLiveStats(livePlanId)
             .then(data => updateStatDisplay(statDiv, data))
             .catch(err => {
@@ -287,15 +249,11 @@
                 statDiv.textContent = '数据加载失败';
                 statDiv.style.color = '#999';
             })
-            .finally(() => {
-                activeRequests--;
-                processQueue();
-            });
-
+            .finally(() => { activeRequests--; processQueue(); });
         if (activeRequests < CONCURRENCY) processQueue();
     }
 
-    // ---------- 月度汇总 UI ----------
+    // ---------- 月度汇总 UI（只在切换月份时刷新）----------
     function insertMonthlyUI() {
         const header = document.querySelector('div.hufnd');
         if (!header) return false;
@@ -303,44 +261,26 @@
 
         const wrap = document.createElement('div');
         wrap.className = 'live-monthly-summary-wrap';
-        wrap.style.cssText = `
-            display: inline-flex;
-            align-items: center;
-            margin-left: 16px;
-            padding: 0 8px;
-            height: 32px;
-            background: #fff;
-            border: 1px solid #e8e8e8;
-            border-radius: 4px;
-            font-size: 12px;
-            white-space: nowrap;
-            vertical-align: middle;
-        `;
+        wrap.style.cssText = 'display:inline-flex;align-items:center;margin-left:16px;padding:0 8px;height:32px;background:#fff;border:1px solid #e8e8e8;border-radius:4px;font-size:12px;white-space:nowrap;vertical-align:middle;';
 
         const label = document.createElement('span');
         label.textContent = '月度汇总';
-        label.style.cssText = 'color:#666; margin-right:8px;';
+        label.style.cssText = 'color:#666;margin-right:8px;';
 
         const picker = document.createElement('input');
         picker.type = 'month';
         picker.value = currentMonth;
         picker.className = 'live-month-picker';
-        picker.style.cssText = `
-            padding: 2px 4px;
-            border: 1px solid #d9d9d9;
-            border-radius: 3px;
-            font-size: 12px;
-            margin-right: 12px;
-            height: 24px;
-        `;
+        picker.style.cssText = 'padding:2px 4px;border:1px solid #d9d9d9;border-radius:3px;font-size:12px;margin-right:12px;height:24px;';
 
         const summary = document.createElement('span');
         summary.className = 'live-monthly-summary';
         summary.textContent = '加载中...';
-        summary.style.cssText = 'font-size: 13px;';
+        summary.style.cssText = 'font-size:13px;';
 
         picker.addEventListener('change', () => {
             currentMonth = picker.value || getCurrentMonth();
+            // 切换月份才触发汇总，不参与轮询
             refreshMonthlySummary();
         });
 
@@ -352,21 +292,13 @@
         monthPicker = picker;
         monthlySummaryDiv = summary;
 
-        scheduleSummaryRefresh(500);
+        // 首次加载时汇总一次
+        refreshMonthlySummary();
         return true;
     }
 
-    function scheduleSummaryRefresh(delay = 1500) {
-        if (summaryRefreshTimer) clearTimeout(summaryRefreshTimer);
-        summaryRefreshTimer = setTimeout(() => {
-            summaryRefreshTimer = null;
-            refreshMonthlySummary();
-        }, delay);
-    }
-
     async function refreshMonthlySummary() {
-        if (!monthlySummaryDiv) return;
-        if (summaryRefreshing) return;
+        if (!monthlySummaryDiv || summaryRefreshing) return;
 
         summaryRefreshing = true;
         monthlySummaryDiv.innerHTML = '<span style="color:#999;">汇总中...</span>';
@@ -376,16 +308,12 @@
         let failCount = 0;
 
         try {
-            // 1. 通过列表接口翻页拿到当月全部直播 ID
             const ids = await fetchAllLivePlanIdsForMonth(currentMonth);
-
             if (ids.length === 0) {
                 monthlySummaryDiv.innerHTML = '<span style="color:#999;">当月暂无直播</span>';
-                summaryRefreshing = false;
                 return;
             }
 
-            // 2. 逐个直播调用统计接口并累加
             const tasks = ids.map(id => () =>
                 fetchLiveStats(id)
                     .then(data => {
@@ -400,16 +328,15 @@
 
             await runWithConcurrency(tasks, CONCURRENCY);
 
-            const formatMoney = num => Number(num).toLocaleString('zh-CN', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2
+            const fmt = num => Number(num).toLocaleString('zh-CN', {
+                minimumFractionDigits: 2, maximumFractionDigits: 2
             });
 
             monthlySummaryDiv.innerHTML = `
-                <span style="color: #666; font-size: 12px;">${currentMonth}：</span>
-                <span style="color: red; font-weight: bold;">成交 ¥${formatMoney(totalGmv / 100)}</span>
-                <span style="color: green; font-weight: bold; margin-left: 8px;">退款 ¥${formatMoney(totalRefund / 100)}</span>
-                ${failCount > 0 ? `<span style="color: #999; margin-left: 4px;">(${failCount}个失败)</span>` : ''}
+                <span style="color:#666;font-size:12px;">${currentMonth}：</span>
+                <span style="color:red;font-weight:bold;">成交 ¥${fmt(totalGmv / 100)}</span>
+                <span style="color:green;font-weight:bold;margin-left:8px;">退款 ¥${fmt(totalRefund / 100)}</span>
+                ${failCount > 0 ? `<span style="color:#999;margin-left:4px;">(${failCount}个失败)</span>` : ''}
             `;
         } catch (err) {
             console.warn('月度汇总异常:', err);
@@ -419,7 +346,7 @@
         }
     }
 
-    // ---------- 轮询 ----------
+    // ---------- 轮询（只刷新单行，不碰月度汇总）----------
     function refreshAllData() {
         for (let [livePlanId, { statDiv, row }] of rowDataMap) {
             if (!document.body.contains(row)) {
@@ -434,12 +361,11 @@
                     statDiv.style.color = '#999';
                 });
         }
-        refreshMonthlySummary();
+        // 注意：这里不再调用 refreshMonthlySummary()
     }
 
     function processAllRows() {
         document.querySelectorAll('tr.zent-grid-tr').forEach(row => processRow(row));
-        scheduleSummaryRefresh();
     }
 
     // ---------- 动态行监听 ----------
@@ -447,28 +373,19 @@
 
     function observeNewRows() {
         if (mutationObserver) return;
-        mutationObserver = new MutationObserver((mutations) => {
+        mutationObserver = new MutationObserver(mutations => {
             let hasNewRow = false;
             for (const mutation of mutations) {
                 if (mutation.type !== 'childList') continue;
                 for (const node of mutation.addedNodes) {
                     if (node.nodeType !== 1) continue;
-                    if (node.matches && node.matches('tr.zent-grid-tr')) {
-                        hasNewRow = true;
-                        break;
-                    }
-                    if (node.querySelector && node.querySelector('tr.zent-grid-tr')) {
-                        hasNewRow = true;
-                        break;
-                    }
+                    if (node.matches && node.matches('tr.zent-grid-tr')) { hasNewRow = true; break; }
+                    if (node.querySelector && node.querySelector('tr.zent-grid-tr')) { hasNewRow = true; break; }
                 }
                 if (hasNewRow) break;
             }
             if (hasNewRow) {
-                setTimeout(() => {
-                    insertMonthlyUI();
-                    processAllRows();
-                }, 300);
+                setTimeout(() => { insertMonthlyUI(); processAllRows(); }, 300);
             }
         });
         mutationObserver.observe(document.body, { childList: true, subtree: true });
@@ -482,7 +399,6 @@
     function stopPolling() {
         if (pollingTimer) { clearInterval(pollingTimer); pollingTimer = null; }
         if (mutationObserver) { mutationObserver.disconnect(); mutationObserver = null; }
-        if (summaryRefreshTimer) { clearTimeout(summaryRefreshTimer); summaryRefreshTimer = null; }
     }
 
     function init() {
@@ -502,12 +418,8 @@
         startPolling();
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
 
     window.addEventListener('beforeunload', stopPolling);
-
 })();
